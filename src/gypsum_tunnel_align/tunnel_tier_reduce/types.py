@@ -5,6 +5,12 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any
 
+# A tier is identified by drying zone, deck level, AND board grade. Keeping the
+# grade inside the reduction key is what prevents standard and high-density
+# boards sharing a deck slot from cross-contaminating each other's moisture
+# statistics during a product changeover.
+TierKey = tuple[str, int, str]
+
 
 class TierMismatchError(ValueError):
     """Raised when attempting to merge or retract incompatible tier accumulators."""
@@ -12,11 +18,12 @@ class TierMismatchError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class TierAccumulator:
-    """Exact 10^9 micro-unit fixed-point accumulator for a (zone, deck) tier."""
+    """Exact 10^9 micro-unit fixed-point accumulator for a (zone, deck, grade) tier."""
 
     rule_version: str
     zone_id: str
     deck_level: int
+    board_grade: str
     active_count: int
     anchor_wetness_q: int
     anchor_temp_q: int
@@ -26,8 +33,8 @@ class TierAccumulator:
     sum_temp_sq_q: int
     sum_valve_grad_q: int
 
-    def tier_key(self) -> tuple[str, int]:
-        return (self.zone_id, self.deck_level)
+    def tier_key(self) -> TierKey:
+        return (self.zone_id, self.deck_level, self.board_grade)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -40,6 +47,7 @@ class TierSummary:
     rule_version: str
     zone_id: str
     deck_level: int
+    board_grade: str
     active_count: int
     wetness_mean: float
     wetness_variance: float
@@ -50,6 +58,9 @@ class TierSummary:
     mean_valve_gradient: float
     empty_guarded: bool
 
+    def tier_key(self) -> TierKey:
+        return (self.zone_id, self.deck_level, self.board_grade)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -59,7 +70,7 @@ class TierReductionSnapshot:
     """Complete deterministic snapshot of reduced accumulators and materialized summaries."""
 
     rule_version: str
-    accumulators: dict[tuple[str, int], TierAccumulator]
+    accumulators: dict[TierKey, TierAccumulator]
     summaries: tuple[TierSummary, ...]
     total_active_count: int
     digest: str

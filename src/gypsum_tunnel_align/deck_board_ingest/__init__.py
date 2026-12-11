@@ -3,6 +3,7 @@
 from gypsum_tunnel_align.deck_board_ingest.api import (
     DeckBoardIngestor,
     make_synthetic_deck_samples,
+    make_synthetic_mixed_grade_samples,
     normalize_board_batch,
     sample_from_dict,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "MaskReason",
     "MaskedBoardRecord",
     "make_synthetic_deck_samples",
+    "make_synthetic_mixed_grade_samples",
     "normalize_board_batch",
     "sample_from_dict",
 ]

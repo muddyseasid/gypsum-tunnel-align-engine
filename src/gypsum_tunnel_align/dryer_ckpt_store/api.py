@@ -8,7 +8,7 @@ import hashlib
 import json
 import sqlite3
 import threading
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 from gypsum_tunnel_align.dryer_ckpt_store.types import (
     CommitOutcome,
@@ -40,8 +40,17 @@ CREATE TABLE IF NOT EXISTS tier_checkpoints (
     anchor_wetness_q TEXT NOT NULL, anchor_temp_q TEXT NOT NULL, sum_wet_dev_q TEXT NOT NULL,
     sum_wet_sq_q TEXT NOT NULL, sum_temp_dev_q TEXT NOT NULL, sum_temp_sq_q TEXT NOT NULL,
     sum_valve_grad_q TEXT NOT NULL, lock_version INTEGER NOT NULL DEFAULT 1, digest TEXT NOT NULL,
-    updated_at TEXT NOT NULL, PRIMARY KEY (rule_version, zone_id, deck_level),
+    updated_at TEXT NOT NULL, board_grade TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (rule_version, zone_id, deck_level, board_grade),
     FOREIGN KEY (rule_version) REFERENCES dryer_rule_versions(rule_version)
+);
+CREATE TABLE IF NOT EXISTS changeover_decisions (
+    changeover_key TEXT NOT NULL, active_rule_version TEXT NOT NULL, from_grade TEXT NOT NULL,
+    to_grade TEXT NOT NULL, chosen_strategy TEXT, feasible INTEGER NOT NULL, rationale TEXT NOT NULL,
+    mixed_batch_invariance_passed INTEGER NOT NULL, memory_bounded INTEGER NOT NULL,
+    evidence_digest TEXT NOT NULL, evidence_json TEXT NOT NULL, decided_at TEXT NOT NULL,
+    PRIMARY KEY (changeover_key, active_rule_version),
+    FOREIGN KEY (active_rule_version) REFERENCES dryer_rule_versions(rule_version)
 );
 """
 
@@ -50,8 +59,10 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _tier_digest(rule_version: str, zone_id: str, deck_level: int, vals: Sequence[int]) -> str:
-    return hashlib.sha256("|".join([rule_version, zone_id, str(deck_level), *(str(v) for v in vals)]).encode()).hexdigest()[:16]
+def _tier_digest(rule_version: str, zone_id: str, deck_level: int, board_grade: str, vals: Sequence[int]) -> str:
+    return hashlib.sha256(
+        "|".join([rule_version, zone_id, str(deck_level), board_grade, *(str(v) for v in vals)]).encode()
+    ).hexdigest()[:16]
 
 
 class DryerCheckpointStore:
@@ -140,42 +151,51 @@ class DryerCheckpointStore:
 
     def _compute_version_digest(self, conn: sqlite3.Connection, rule_version: str) -> str:
         rows = conn.execute(
-            "SELECT zone_id, deck_level, active_count, digest FROM tier_checkpoints WHERE rule_version=? ORDER BY zone_id, deck_level",
+            "SELECT zone_id, deck_level, board_grade, active_count, digest FROM tier_checkpoints "
+            "WHERE rule_version=? ORDER BY zone_id, deck_level, board_grade",
             (rule_version,),
         ).fetchall()
-        tiers = [(r["zone_id"], int(r["deck_level"]), int(r["active_count"]), r["digest"]) for r in rows if int(r["active_count"]) > 0]
+        tiers = [
+            (r["zone_id"], int(r["deck_level"]), str(r["board_grade"]), int(r["active_count"]), r["digest"])
+            for r in rows if int(r["active_count"]) > 0
+        ]
         return hashlib.sha256(json.dumps({"rule_version": rule_version, "tiers": tiers}, separators=(",", ":")).encode()).hexdigest()[:16]
 
     def _apply_deltas(self, conn: sqlite3.Connection, rule_version: str, deltas: Sequence[TierDeltaPayload], sign: int, now: str) -> None:
         for d in deltas:
             row = conn.execute(
-                "SELECT * FROM tier_checkpoints WHERE rule_version=? AND zone_id=? AND deck_level=?",
-                (rule_version, d.zone_id, d.deck_level),
+                "SELECT * FROM tier_checkpoints WHERE rule_version=? AND zone_id=? AND deck_level=? AND board_grade=?",
+                (rule_version, d.zone_id, d.deck_level, d.board_grade),
             ).fetchone()
             dv = (d.active_count, d.sum_wet_dev_q, d.sum_wet_sq_q, d.sum_temp_dev_q, d.sum_temp_sq_q, d.sum_valve_grad_q)
             if row is None:
                 if sign < 0:
-                    raise OptimisticLockError(f"Cannot retract missing tier ({d.zone_id}, {d.deck_level})")
+                    raise OptimisticLockError(f"Cannot retract missing tier ({d.zone_id}, {d.deck_level}, {d.board_grade})")
                 conn.execute(
-                    "INSERT INTO tier_checkpoints VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                    "INSERT INTO tier_checkpoints "
+                    "(rule_version, zone_id, deck_level, active_count, anchor_wetness_q, anchor_temp_q, "
+                    "sum_wet_dev_q, sum_wet_sq_q, sum_temp_dev_q, sum_temp_sq_q, sum_valve_grad_q, "
+                    "lock_version, digest, updated_at, board_grade) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)",
                     (rule_version, d.zone_id, d.deck_level, d.active_count, str(d.anchor_wetness_q), str(d.anchor_temp_q),
-                     *(str(v) for v in dv[1:]), _tier_digest(rule_version, d.zone_id, d.deck_level, dv), now),
+                     *(str(v) for v in dv[1:]), _tier_digest(rule_version, d.zone_id, d.deck_level, d.board_grade, dv), now,
+                     d.board_grade),
                 )
             else:
                 expected_lock = int(row["lock_version"])
                 cv = tuple(int(row[k]) for k in ("active_count", "sum_wet_dev_q", "sum_wet_sq_q", "sum_temp_dev_q", "sum_temp_sq_q", "sum_valve_grad_q"))
                 nv = tuple(c + sign * x for c, x in zip(cv, dv))
                 if nv[0] < 0:
-                    raise OptimisticLockError(f"Negative active_count on ({d.zone_id}, {d.deck_level})")
+                    raise OptimisticLockError(f"Negative active_count on ({d.zone_id}, {d.deck_level}, {d.board_grade})")
                 cur = conn.execute(
                     "UPDATE tier_checkpoints SET active_count=?, sum_wet_dev_q=?, sum_wet_sq_q=?, sum_temp_dev_q=?, "
                     "sum_temp_sq_q=?, sum_valve_grad_q=?, lock_version=lock_version+1, digest=?, updated_at=? "
-                    "WHERE rule_version=? AND zone_id=? AND deck_level=? AND lock_version=?",
-                    (nv[0], *(str(v) for v in nv[1:]), _tier_digest(rule_version, d.zone_id, d.deck_level, nv), now,
-                     rule_version, d.zone_id, d.deck_level, expected_lock),
+                    "WHERE rule_version=? AND zone_id=? AND deck_level=? AND board_grade=? AND lock_version=?",
+                    (nv[0], *(str(v) for v in nv[1:]),
+                     _tier_digest(rule_version, d.zone_id, d.deck_level, d.board_grade, nv), now,
+                     rule_version, d.zone_id, d.deck_level, d.board_grade, expected_lock),
                 )
                 if cur.rowcount != 1:
-                    raise OptimisticLockError(f"Optimistic lock conflict on ({d.zone_id}, {d.deck_level})")
+                    raise OptimisticLockError(f"Optimistic lock conflict on ({d.zone_id}, {d.deck_level}, {d.board_grade})")
 
     def commit_tier_deltas(
         self, batch_key: str, rule_version: str, deltas: Sequence[TierDeltaPayload],
@@ -217,13 +237,16 @@ class DryerCheckpointStore:
     def load_tier_checkpoints(self, rule_version: str) -> tuple[TierCheckpointRow, ...]:
         """Load all isolated tier checkpoints belonging strictly to rule_version."""
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM tier_checkpoints WHERE rule_version=? ORDER BY zone_id, deck_level", (rule_version,)).fetchall()
+            rows = self._conn.execute(
+                "SELECT * FROM tier_checkpoints WHERE rule_version=? ORDER BY zone_id, deck_level, board_grade",
+                (rule_version,),
+            ).fetchall()
             return tuple(
                 TierCheckpointRow(
                     str(r["rule_version"]), str(r["zone_id"]), int(r["deck_level"]), int(r["active_count"]),
                     int(r["anchor_wetness_q"]), int(r["anchor_temp_q"]), int(r["sum_wet_dev_q"]), int(r["sum_wet_sq_q"]),
                     int(r["sum_temp_dev_q"]), int(r["sum_temp_sq_q"]), int(r["sum_valve_grad_q"]),
-                    int(r["lock_version"]), str(r["digest"]), str(r["updated_at"]),
+                    int(r["lock_version"]), str(r["digest"]), str(r["updated_at"]), str(r["board_grade"]),
                 )
                 for r in rows
             )
@@ -240,6 +263,83 @@ class DryerCheckpointStore:
                  "retracted": bool(r["retracted"]), "payload_digest": str(r["payload_digest"]), "committed_at": str(r["committed_at"])}
                 for r in rows
             ]
+
+    def record_changeover_decision(self, evidence: dict[str, Any]) -> dict[str, Any]:
+        """Persist an auditable changeover decision keyed by (key, rule version).
+
+        Re-recording the same (changeover_key, rule_version) replays idempotently:
+        the first recorded evidence is retained so the audit trail is immutable.
+        """
+        key = str(evidence["changeover_key"])
+        rule_version = str(evidence["active_rule_version"])
+        now = _utc_now()
+        payload = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
+        with self._immediate_tx() as conn:
+            existing = conn.execute(
+                "SELECT evidence_json, decided_at FROM changeover_decisions "
+                "WHERE changeover_key=? AND active_rule_version=?",
+                (key, rule_version),
+            ).fetchone()
+            if existing is not None:
+                return {"idempotent_replay": True, "changeover_key": key,
+                        "evidence_digest": str(evidence.get("evidence_digest", "")),
+                        "decided_at": str(existing["decided_at"])}
+            conn.execute(
+                "INSERT INTO changeover_decisions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    key, rule_version, str(evidence.get("from_grade", "")), str(evidence.get("to_grade", "")),
+                    None if evidence.get("chosen_strategy") is None else str(evidence["chosen_strategy"]),
+                    1 if evidence.get("feasible") else 0, str(evidence.get("rationale", "")),
+                    1 if evidence.get("mixed_batch_invariance_passed") else 0,
+                    1 if evidence.get("memory_bounded") else 0,
+                    str(evidence.get("evidence_digest", "")), payload, now,
+                ),
+            )
+            return {"idempotent_replay": False, "changeover_key": key,
+                    "evidence_digest": str(evidence.get("evidence_digest", "")), "decided_at": now}
+
+    def list_changeover_decisions(self) -> list[dict[str, Any]]:
+        """List all recorded changeover decisions in recorded order."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM changeover_decisions ORDER BY decided_at ASC, changeover_key ASC"
+            ).fetchall()
+            return [
+                {
+                    "changeover_key": str(r["changeover_key"]),
+                    "active_rule_version": str(r["active_rule_version"]),
+                    "from_grade": str(r["from_grade"]),
+                    "to_grade": str(r["to_grade"]),
+                    "chosen_strategy": None if r["chosen_strategy"] is None else str(r["chosen_strategy"]),
+                    "feasible": bool(r["feasible"]),
+                    "rationale": str(r["rationale"]),
+                    "mixed_batch_invariance_passed": bool(r["mixed_batch_invariance_passed"]),
+                    "memory_bounded": bool(r["memory_bounded"]),
+                    "evidence_digest": str(r["evidence_digest"]),
+                    "evidence": json.loads(str(r["evidence_json"])),
+                    "decided_at": str(r["decided_at"]),
+                }
+                for r in rows
+            ]
+
+    def get_changeover_decision(self, changeover_key: str, rule_version: str) -> dict[str, Any] | None:
+        """Fetch one recorded changeover decision, or None if it was never recorded."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM changeover_decisions WHERE changeover_key=? AND active_rule_version=?",
+                (changeover_key, rule_version),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "changeover_key": str(row["changeover_key"]),
+                "active_rule_version": str(row["active_rule_version"]),
+                "chosen_strategy": None if row["chosen_strategy"] is None else str(row["chosen_strategy"]),
+                "feasible": bool(row["feasible"]),
+                "evidence_digest": str(row["evidence_digest"]),
+                "evidence": json.loads(str(row["evidence_json"])),
+                "decided_at": str(row["decided_at"]),
+            }
 
     def version_digest(self, rule_version: str) -> str:
         with self._lock:

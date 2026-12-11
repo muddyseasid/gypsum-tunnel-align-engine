@@ -63,17 +63,40 @@ dryer_ckpt_store ──────┼──► tunnel_tier_reduce ──┬─�
 
 ### 3.5 SQLite WAL 检查点与乐观锁（`dryer_ckpt_store`）
 
-- 持久化表包括 `dryer_rule_versions`、`deck_commits` 与 `tier_checkpoints`，大整数定点累加值以十进制字符串保存于 `TEXT` 列，避免 SQLite 64 位有符号整数溢出。
+- 持久化表包括 `dryer_rule_versions`、`deck_commits`、`tier_checkpoints` 与 `changeover_decisions`，大整数定点累加值以十进制字符串保存于 `TEXT` 列，避免 SQLite 64 位有符号整数溢出。`tier_checkpoints` 主键为 `(rule_version, zone_id, deck_level, board_grade)`，使两型号在同一板层彼此隔离。
 - 所有写入事务显式执行 `BEGIN IMMEDIATE`，支持 `expected_lock_epoch` 乐观锁检查、`batch_key` 幂等重放与精确撤回。
+- `changeover_decisions` 以 `(changeover_key, active_rule_version)` 为主键保存裁决证据：`evidence_digest`、`rationale`、逐候选门限与验收明细的完整 JSON。重复登记同一证据幂等返回首次记录，保证审计账本不可被静默覆盖。
 
-### 3.6 流式 O(N) 内存约束
+### 3.6 型号隔离归约（`tunnel_tier_reduce`）
 
-- `TunnelTierReducer` 仅按 `(zone_id, deck_level)` 维护固定大小的整数状态桶，不保存全量历史明细数组，处理 N 条采样时内存占用保持线性受控。
+- 区段键由 `(zone_id, deck_level)` 扩展为 `(zone_id, deck_level, board_grade)`，定点累加器与摘要均携带 `board_grade`。普板与高密板即使共用同一温区、同一板层，也各自累加一、二阶偏移量与阀门梯度，互不串扰。
+- 归约、分片合并、撤回、摘要与检查点序列化全部沿用整数逐字段加减，型号只是在键中增加一维，五态等价与精确撤回不变量完全保留。
 
-## 4. 二期演进预留钩子（Phase-2 Hooks）
+### 3.7 混批换产裁决（`changeover_adjudicator`）
+
+- 换产窗口内两种型号同时滞留烘道。系统对每一候选策略（`grade_split_trial` 分型试行 / `fast_cut` 整道快切）分别套用**进入型号与原型号各自的验收带**（湿份目标±容差、排湿风温上限、过烤板数、最低合格率），并对废板数、换型时延、内存上限、现网不下扰、回滚可复现五项硬门限逐项判定。
+- 验收计数采用可交换可结合的整数 `GradeTally`（`active/masked/rejected/overbake/under_dry/over_dry/forced_fail` + 微单位和 + 最大温度），按区拆开、乱序、补零后合并结果逐位一致。
+- `fast_cut` 将跨切口的首尾若干块板按错误热工曲线烘焙（强制过烤失败），`grade_split_trial` 仅在换向初期轻微扰动，故典型工况下分型试行两型号同时达标、快切在进入型号上过烤越限。裁决按 `waste·废板权重 + duration·时延权重 + overbake·质量权重` 选最低成本可行方案。
+- 选型结果连同逐候选证据写入 `changeover_decisions`，`evidence_digest` 可重放复现；`run_changeover_trial` 以 `commit=False` 影子评估，前后现网检查点摘要与阀门快照逐位一致。
+
+### 3.8 流式 O(N) 内存约束
+
+- `TunnelTierReducer` 仅按 `(zone_id, deck_level, board_grade)` 维护固定大小的整数状态桶，不保存全量历史明细数组，处理 N 条采样时内存占用保持线性受控。
+
+## 4. 模块依赖与换产裁决数据流
+
+```text
+deck_board_ingest ── board_grade ──► tunnel_tier_reduce ──► changeover_adjudicator
+                                          │                      │
+dryer_ckpt_store ◄── changeover_decisions ┘                      └──► orchestrator ──► http_api / cli
+```
+
+- `changeover_adjudicator` 仅依赖 `deck_board_ingest` 与 `tunnel_tier_reduce` 的公共契约，不反向依赖存储层；裁决证据的持久化由 `orchestrator` 调用 `dryer_ckpt_store` 完成，保持 DAG 无环。
+
+## 5. 二期演进预留钩子（Phase-2 Hooks）
 
 在保持当前 v1 接口与测试完全稳定的前提下，架构为后续演进预留三处扩展边界：
 
-1. **动态微批混排打包对齐（Dynamic Micro-Batch Packing）**：在 `deck_board_ingest.IngestPolicy` 中扩展 `pack_window_sec` 与 `max_pad_ratio`，允许将不同温区的异步短包按时间窗动态拼批并维持掩码零贡献与定点归约不变性。
-2. **灰度双版本影子回滚隔离（Canary Shadow Rule Isolation）**：在 `dryer_ckpt_store` 与 `orchestrator.GypsumTunnelOrchestrator` 中支持同时挂载 `active_rule` 与 `shadow_rule` 两个并行检查点分区，在线比对阀门梯度差异并在超阈时一键回滚。
+1. **动态微批混排打包对齐（Dynamic Micro-Batch Packing）**：在 `deck_board_ingest.IngestPolicy` 中扩展 `pack_window_sec` 与 `max_pad_ratio`，允许将不同温区的异步短包按时间窗动态拼批并维持掩码零贡献与定点归约不变性。（`board_grade` 型号维与型号隔离归约已在本次落地。）
+2. **灰度双版本影子回滚隔离（Canary Shadow Rule Isolation）**：在 `dryer_ckpt_store` 与 `orchestrator.GypsumTunnelOrchestrator` 中支持同时挂载 `active_rule` 与 `shadow_rule` 两个并行检查点分区，在线比对阀门梯度差异并在超阈时一键回滚。（`run_changeover_trial` 的 `commit=False` 影子评估与现网不下扰校验已先行落地。）
 3. **自适应离群分片降权与增量对账快照（Adaptive Outlier Shard Downweighting & Incremental Reconciliation）**：在 `calcine_drift_guard` 与 `board_batch_replay` 之间引入分片级信誉权重因子与周期性增量对账快照表，实现对持续漂移采集节点的平滑降权与秒级断点对账。

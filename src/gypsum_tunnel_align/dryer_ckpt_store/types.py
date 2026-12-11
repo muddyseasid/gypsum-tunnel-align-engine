@@ -41,6 +41,7 @@ class TierDeltaPayload:
     active_count: int
     anchor_wetness_q: int
     anchor_temp_q: int
+    board_grade: str
     sum_wet_dev_q: int
     sum_wet_sq_q: int
     sum_temp_dev_q: int
@@ -64,6 +65,7 @@ class TierDeltaPayload:
             active_count=int(raw["active_count"]),
             anchor_wetness_q=int(raw["anchor_wetness_q"]),
             anchor_temp_q=int(raw["anchor_temp_q"]),
+            board_grade=str(raw.get("board_grade", "")),
             sum_wet_dev_q=int(raw["sum_wet_dev_q"]),
             sum_wet_sq_q=int(raw["sum_wet_sq_q"]),
             sum_temp_dev_q=int(raw["sum_temp_dev_q"]),
@@ -90,12 +92,14 @@ class TierCheckpointRow:
     lock_version: int
     digest: str
     updated_at: str
+    board_grade: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "rule_version": self.rule_version,
             "zone_id": self.zone_id,
             "deck_level": self.deck_level,
+            "board_grade": self.board_grade,
             "active_count": self.active_count,
             "lock_version": self.lock_version,
             "digest": self.digest,

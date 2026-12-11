@@ -38,6 +38,7 @@ class BoardMoistureSample:
     slot_mask: int = 1
     shard_id: str = "shard-0"
     batch_key: str = ""
+    board_grade: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -70,6 +71,7 @@ class MaskedBoardRecord:
     is_active: bool
     mask_reason: MaskReason
     shard_id: str
+    board_grade: str = ""
 
     def tier_key(self) -> tuple[str, int]:
         return (self.zone_id, self.deck_level)

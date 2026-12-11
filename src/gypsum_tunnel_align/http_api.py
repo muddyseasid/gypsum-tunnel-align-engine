@@ -8,8 +8,9 @@ import json
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from gypsum_tunnel_align.deck_board_ingest.api import sample_from_dict
-from gypsum_tunnel_align.deck_board_ingest.types import IngestValidationError
+from gypsum_tunnel_align.changeover_adjudicator.api import ChangeoverPolicy, verify_mixed_batch_invariance
+from gypsum_tunnel_align.deck_board_ingest.api import DeckBoardIngestor, sample_from_dict
+from gypsum_tunnel_align.deck_board_ingest.types import IngestPolicy, IngestValidationError
 from gypsum_tunnel_align.dryer_ckpt_store.types import (
     OptimisticLockError,
     RuleVersionNotFoundError,
@@ -38,6 +39,21 @@ API_ROUTES: tuple[dict[str, str], ...] = (
         "method": "POST",
         "path": "/api/v1/dryer/rollback",
         "summary": "Switch or roll back active dryer rule version with optimistic locking",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/dryer/changeover/adjudicate",
+        "summary": "Score mixed-grade changeover strategies and record an auditable decision",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/dryer/changeover/trial",
+        "summary": "Run a shadow changeover trial without disturbing live steam control",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/dryer/changeover/decisions",
+        "summary": "List persisted changeover decisions with their evidence trail",
     },
 )
 
@@ -80,6 +96,12 @@ class DryerHTTPDispatcher:
                 return self._handle_post_decks(body)
             if upper_method == "POST" and path == "/api/v1/dryer/rollback":
                 return self._handle_post_rollback(body)
+            if upper_method == "POST" and path == "/api/v1/dryer/changeover/adjudicate":
+                return self._handle_post_changeover_adjudicate(body)
+            if upper_method == "POST" and path == "/api/v1/dryer/changeover/trial":
+                return self._handle_post_changeover_trial(body)
+            if upper_method == "GET" and path == "/api/v1/dryer/changeover/decisions":
+                return (HTTPStatus.OK, self._orchestrator.get_changeover_decisions())
             return (
                 HTTPStatus.NOT_FOUND,
                 {"error": "not_found", "method": upper_method, "path": path},
@@ -145,6 +167,73 @@ class DryerHTTPDispatcher:
         res = self._orchestrator.rollback_rule_version(
             target_version=target_version,
             expected_lock_epoch=expected_epoch,
+        )
+        return (HTTPStatus.OK, res)
+
+    def _changeover_policy(self, payload: dict[str, Any]) -> ChangeoverPolicy:
+        raw = payload.get("policy")
+        if not isinstance(raw, dict):
+            return ChangeoverPolicy()
+        allowed = {
+            "grade_split_overhead_sec", "grade_split_purge_sec", "fast_cut_overhead_sec",
+            "fast_cut_shock_window_sec", "fast_cut_straddle_boards", "latency_bound_sec",
+            "max_waste_boards", "min_grade_pass_rate", "memory_bound_kib",
+            "waste_weight", "time_weight", "quality_weight",
+        }
+        kwargs = {k: v for k, v in raw.items() if k in allowed}
+        return ChangeoverPolicy(**kwargs)
+
+    def _parse_changeover_samples(self, payload: dict[str, Any]) -> list:
+        raw_samples = payload.get("samples")
+        if not isinstance(raw_samples, list) or not raw_samples:
+            raise ValueError("samples must be a non-empty JSON array")
+        return [sample_from_dict(item) for item in raw_samples]
+
+    def _handle_post_changeover_adjudicate(self, body: bytes | None) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body)
+        samples = self._parse_changeover_samples(payload)
+        from_grade = str(payload.get("from_grade", "std"))
+        to_grade = str(payload.get("to_grade", "highdensity"))
+        changeover_key = str(payload.get("changeover_key", "changeover")).strip() or "changeover"
+        watermark_raw = payload.get("watermark_ts")
+        watermark_ts = None if watermark_raw is None else int(watermark_raw)
+        seed = int(payload.get("seed", 9909))
+        policy = self._changeover_policy(payload)
+
+        ingest_report = DeckBoardIngestor(IngestPolicy(watermark_ts=watermark_ts)).ingest(samples)
+        grades = tuple(sorted({r.board_grade for r in ingest_report.records if r.board_grade})) or (from_grade, to_grade)
+        invariance = verify_mixed_batch_invariance(
+            samples, grades, seed=seed,
+            watermark_ts=watermark_ts,
+        )
+        res = self._orchestrator.adjudicate_changeover(
+            ingest_report.records,
+            from_grade=from_grade,
+            to_grade=to_grade,
+            changeover_key=changeover_key,
+            policy=policy,
+            mixed_invariance=invariance,
+        )
+        return (HTTPStatus.OK, res)
+
+    def _handle_post_changeover_trial(self, body: bytes | None) -> tuple[int, dict[str, Any]]:
+        payload = self._parse_json_body(body)
+        samples = self._parse_changeover_samples(payload)
+        from_grade = str(payload.get("from_grade", "std"))
+        to_grade = str(payload.get("to_grade", "highdensity"))
+        changeover_key = str(payload.get("changeover_key", "changeover")).strip() or "changeover"
+        watermark_raw = payload.get("watermark_ts")
+        watermark_ts = None if watermark_raw is None else int(watermark_raw)
+        seed = int(payload.get("seed", 9909))
+        policy = self._changeover_policy(payload)
+        res = self._orchestrator.run_changeover_trial(
+            samples,
+            from_grade=from_grade,
+            to_grade=to_grade,
+            changeover_key=changeover_key,
+            seed=seed,
+            policy=policy,
+            watermark_ts=watermark_ts,
         )
         return (HTTPStatus.OK, res)
 

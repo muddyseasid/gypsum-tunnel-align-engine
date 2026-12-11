@@ -147,7 +147,7 @@ class CalcineDriftGuard:
         rule: DryerRuleVersion,
     ) -> CalcineDriftReport:
         by_zone: dict[str, list[TierAccumulator]] = defaultdict(list)
-        for (_, _), acc in sorted(snapshot.accumulators.items()):
+        for _, acc in sorted(snapshot.accumulators.items()):
             by_zone[acc.zone_id].append(acc)
 
         if not by_zone:

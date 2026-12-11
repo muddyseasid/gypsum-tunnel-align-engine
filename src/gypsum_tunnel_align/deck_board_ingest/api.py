@@ -49,6 +49,7 @@ def sample_from_dict(payload: dict[str, Any]) -> BoardMoistureSample:
         slot_mask=int(payload.get("slot_mask", 1)),
         shard_id=str(payload.get("shard_id", "shard-0")).strip() or "shard-0",
         batch_key=str(payload.get("batch_key", "")).strip(),
+        board_grade=str(payload.get("board_grade", "")).strip(),
     )
 
 
@@ -135,6 +136,7 @@ class DeckBoardIngestor:
                 MaskedBoardRecord(
                     sample.sample_id, sample.zone_id, sample.deck_level, sample.event_ts,
                     wet, temp, pres, 1.0 if is_active else 0.0, is_active, reason, sample.shard_id,
+                    sample.board_grade,
                 )
             )
 
@@ -152,6 +154,7 @@ def normalize_board_batch(samples: Iterable[BoardMoistureSample], policy: Ingest
 def make_synthetic_deck_samples(
     count: int = 48, seed: int = 9909, include_faults: bool = True,
     base_ts: int = 1_700_000_000, wetness_offset: float = 0.0,
+    board_grade: str = "",
 ) -> list[BoardMoistureSample]:
     """Generate deterministic multi-deck steam drying tunnel moisture samples."""
     rng = random.Random(seed)
@@ -180,6 +183,54 @@ def make_synthetic_deck_samples(
             BoardMoistureSample(
                 f"BRD-{seed}-{idx:05d}", zone, deck, event_ts, wetness, temp_c,
                 pressure, True, board_broken, slot_mask, f"shard-{idx % 3}", f"batch-{seed}",
+                board_grade,
             )
         )
+    return samples
+
+
+def make_synthetic_mixed_grade_samples(
+    count: int = 32,
+    seed: int = 9909,
+    grades: tuple[str, ...] = ("std", "highdensity"),
+    base_ts: int = 1_700_000_000,
+) -> list[BoardMoistureSample]:
+    """Generate a batch where several board grades share the same tunnel decks.
+
+    Samples deliberately interleave grades across zones and deck levels so that a
+    changeover mixes both grades in every zone at once.  A handful of empty and
+    broken slots are appended so masks can be proven to contribute nothing.
+    """
+    rng = random.Random(seed)
+    zone_temp = {"ZONE-A": 148.0, "ZONE-B": 156.0, "ZONE-C": 164.0, "ZONE-D": 172.0}
+    grade_target = {"std": 12.5, "highdensity": 10.8, "": 12.5}
+    grade_temp = {"std": 164.0, "highdensity": 158.0, "": 164.0}
+    zone_temp_adj = {"ZONE-A": -6.0, "ZONE-B": -2.0, "ZONE-C": 2.0, "ZONE-D": 6.0}
+    samples: list[BoardMoistureSample] = []
+    for idx in range(count):
+        zone = _DEFAULT_ZONES[idx % len(_DEFAULT_ZONES)]
+        deck = (idx // len(_DEFAULT_ZONES)) % 4 + 1
+        grade = grades[idx % len(grades)] if grades else ""
+        wetness = round(grade_target.get(grade, 12.5) + rng.uniform(-0.3, 0.3), 6)
+        temp_c = round(
+            grade_temp.get(grade, 164.0) + zone_temp_adj[zone] + rng.uniform(-1.5, 1.5), 6
+        )
+        samples.append(
+            BoardMoistureSample(
+                f"MIX-{seed}-{idx:05d}", zone, deck, base_ts + idx * 5, wetness, temp_c,
+                420.0, True, False, 1, f"shard-{idx % 3}", f"mix-{seed}", grade,
+            )
+        )
+    samples.append(
+        BoardMoistureSample(
+            f"MIX-{seed}-EMPTY", "ZONE-B", 2, base_ts + count * 5, 9999.0, 9999.0,
+            slot_mask=0, shard_id="shard-pad", batch_key=f"mix-{seed}", board_grade=grades[0],
+        )
+    )
+    samples.append(
+        BoardMoistureSample(
+            f"MIX-{seed}-BROKEN", "ZONE-C", 3, base_ts + count * 5 + 1, -500.0, 9999.0,
+            board_broken=True, shard_id="shard-pad", batch_key=f"mix-{seed}", board_grade=grades[-1],
+        )
+    )
     return samples

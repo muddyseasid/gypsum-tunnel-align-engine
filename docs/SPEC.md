@@ -17,6 +17,7 @@
 | `board_broken` | `bool` | 是否断板，`True` 时权重置 `0.0` |
 | `slot_mask` | `int` | `0` 表示空层填充占位，权重置 `0.0` |
 | `shard_id` | `str` | 采集分片标识（默认 `shard-0`） |
+| `board_grade` | `str` | 板材型号/牌号（如 `std`、`highdensity`）；空串表示未标注型号，参与默认档统计 |
 
 ### 1.2 工艺规则版本（`DryerRuleVersion`）
 
@@ -38,12 +39,18 @@
 5. **极端风险分归一不变量**：输入得分跨度达到 `[-1e5, +1e5]` 时，活跃温区归一权重全部有限且总和为 `1.0 ± 1e-12`，空温区权重恒为 `0.0`。
 6. **幂等提交与精确撤回不变量**：重复提交相同 `(batch_key, rule_version)` 不改变检查点摘要；提交批次 B 后再撤回 B，检查点摘要必须恢复至提交 B 之前的原值。
 7. **乐观锁与回滚隔离不变量**：使用过期 `expected_lock_epoch` 触发提交或版本切换必须返回 `OptimisticLockError`（HTTP `409`）；切换并回滚规则版本后，目标版本检查点与阀门累积器不受其他版本写入污染。
+8. **型号隔离归约不变量**：区段键为 `(zone_id, deck_level, board_grade)`。同一温区同一板层的普板与高密板各自成层，互不混算；追加任意空层/断板/哨兵样本后两型号统计与摘要偏差严格为 `0.0`。
+9. **混批拆区/乱序/补零不变量**：同一混批按区拆开、乱序重排、或追加空层补零后，定点区段摘要逐位一致（`max_abs_delta == 0.0`）。
+10. **双型号同时验收不变量**：换产裁决对进入型号与原型号同时套用各自验收带（湿份目标±容差、排湿风温上限、过烤板数、最低合格率），只有两型号同时达标且废板数、换型时延、内存上限等硬约束全部通过，候选方案才判为可行。
+11. **试行不下扰现网不变量**：`run_changeover_trial` 以 `commit=False` 影子评估混批，前后现网检查点摘要与阀门开度快照逐位一致（`live_steam_untouched == True`）。
+12. **裁决留痕与可复现不变量**：同一 `(changeover_key, rule_version)` 的裁决证据摘要 `evidence_digest` 可重放复现（含换版与回滚后）；重复登记同一证据幂等返回首次记录，裁决账本不可被覆盖；不同规则版本各留一条隔离记录。
 
 ## 3. CLI 命令规范
 
 - `python3 -m gypsum_tunnel_align.cli demo [--seed 9909] [--db :memory:]`
 - `python3 -m gypsum_tunnel_align.cli bench [--items 800] [--batches 8] [--seed 9909]`
 - `python3 -m gypsum_tunnel_align.cli fault-replay [--seed 9909]`（别名：`fuzz`）
+- `python3 -m gypsum_tunnel_align.cli changeover [--seed 9909] [--count 32] [--from-grade std] [--to-grade highdensity] [--max-waste 8] [--db :memory:]`
 - `python3 -m gypsum_tunnel_align.cli serve [--host 0.0.0.0] [--port 8000] [--db :memory:]`
 
 ## 4. HTTP 接口契约
@@ -54,6 +61,9 @@
 - `GET /api/v1/dryer/state[?rule_version=...]` -> `200 OK`
 - `GET /api/v1/dryer/reconcile[?rule_version=...]` -> `200 OK`
 - `POST /api/v1/dryer/rollback` -> `200 OK` / `400 Bad Request` / `404 Not Found` / `409 Conflict`
+- `POST /api/v1/dryer/changeover/adjudicate` -> `200 OK` / `400 Bad Request`
+- `POST /api/v1/dryer/changeover/trial` -> `200 OK` / `400 Bad Request`
+- `GET /api/v1/dryer/changeover/decisions` -> `200 OK`
 - 未知路径 -> `404 Not Found`
 
 ## 5. 二期扩展契约预留
@@ -61,3 +71,18 @@
 1. **混排微批打包契约**：后续版本可在 `POST /api/v1/dryer/decks` 请求体增加可选字段 `packing_window_sec` 与 `allow_mixed_zones`，保持向后兼容。
 2. **影子版本对账契约**：后续版本可在 `GET /api/v1/dryer/reconcile` 返回体中增加 `shadow_rule_diff` 块用于灰度版本双轨对比。
 3. **分片降权与增量快照契约**：后续版本可在 `tier_checkpoints` 旁增加 `shard_reliability_weights` 表与增量对账游标，不破坏既有三表结构。
+
+## 6. 混批换产裁决契约（已实现）
+
+`POST /api/v1/dryer/changeover/adjudicate` 请求体：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `samples` | `list` | 非空混批采样数组（须携带 `board_grade`，或由 `from_grade`/`to_grade` 推断） |
+| `from_grade` / `to_grade` | `str` | 原型号 / 进入型号，默认 `std` / `highdensity` |
+| `changeover_key` | `str` | 裁决键，默认 `changeover` |
+| `watermark_ts` | `int \| None` | 因果水位，可选 |
+| `seed` | `int` | 混批乱序对拍种子，默认 `9909` |
+| `policy` | `dict` | 覆盖 `ChangeoverPolicy` 字段（废板上限、换型时延上限、内存上限、目标权重等） |
+
+响应体包含 `chosen_strategy`（`grade_split_trial` / `fast_cut` / `null`）、`feasible`、`rationale`、`evidence_digest` 与逐候选 `candidates[*].grade_acceptances` / `gates` / `metrics`。`POST /api/v1/dryer/changeover/trial` 在裁决之外额外返回 `mixed_batch_invariance`、`live_steam_untouched`、`replay.reproducible` 等现网不下扰证据。

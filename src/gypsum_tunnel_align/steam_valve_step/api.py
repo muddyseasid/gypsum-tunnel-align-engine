@@ -86,7 +86,7 @@ class SteamValveController:
                 f"Snapshot rule_version '{snapshot.rule_version}' does not match "
                 f"active valve rule '{self._rule.rule_version}'"
             )
-        for (_, _), acc in sorted(snapshot.accumulators.items()):
+        for _, acc in sorted(snapshot.accumulators.items()):
             if acc.active_count <= 0:
                 continue
             zone = acc.zone_id

@@ -33,8 +33,8 @@ from gypsum_tunnel_align.tunnel_tier_reduce.types import TierReductionSnapshot
 
 
 def _max_snapshot_delta(ref: TierReductionSnapshot, other: TierReductionSnapshot) -> float:
-    ref_map = {(s.zone_id, s.deck_level): s for s in ref.summaries}
-    oth_map = {(s.zone_id, s.deck_level): s for s in other.summaries}
+    ref_map = {(s.zone_id, s.deck_level, s.board_grade): s for s in ref.summaries}
+    oth_map = {(s.zone_id, s.deck_level, s.board_grade): s for s in other.summaries}
     if set(ref_map.keys()) != set(oth_map.keys()):
         return math.inf
     max_delta = 0.0

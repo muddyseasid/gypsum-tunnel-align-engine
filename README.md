@@ -18,6 +18,9 @@ pytest -q
 # 运行合成多层烘道演示（输出五态最大偏差、隔离温区、水位截断数与检查点摘要）
 PYTHONPATH=src python3 -m gypsum_tunnel_align.cli demo --seed 9909
 
+# 运行混批换产裁决：对分型试行与整道快切两方案打分，双型号同时验收并留痕
+PYTHONPATH=src python3 -m gypsum_tunnel_align.cli changeover --seed 9909 --count 32
+
 # 运行流式 O(N) 吞吐、P95 延迟与 tracemalloc 峰值内存基准
 PYTHONPATH=src python3 -m gypsum_tunnel_align.cli bench --items 800 --batches 8
 
@@ -30,19 +33,20 @@ PYTHONPATH=src python3 -m gypsum_tunnel_align.cli serve --host 127.0.0.1 --port 
 
 ## 系统架构与七个独立领域模块
 
-项目在 `src/gypsum_tunnel_align/` 下按严格有向无环图（DAG）拆分为 7 个独立子包，每个子包仅通过 `types.py`、`api.py` 与 `__init__.py` 对外暴露公共契约：
+项目在 `src/gypsum_tunnel_align/` 下按严格有向无环图（DAG）拆分为 7 个核心子包（另有 `changeover_adjudicator` 混批换产裁决子包），每个子包仅通过 `types.py`、`api.py` 与 `__init__.py` 对外暴露公共契约：
 
 | 领域子包 | 职责边界 | 上游依赖 |
 | --- | --- | --- |
-| `deck_board_ingest` | 多层烘道板材湿份采样接入、因果事件水位截断、空层/断板/缺失哨兵掩码零贡献隔离与规范排序 | 无 |
-| `dryer_ckpt_store` | SQLite WAL 版本与检查点库（`dryer_rule_versions`、`deck_commits`、`tier_checkpoints`），`BEGIN IMMEDIATE` 乐观锁、幂等重放、撤回与回滚隔离 | 无 |
+| `deck_board_ingest` | 多层烘道板材湿份采样接入、型号标注、因果事件水位截断、空层/断板/缺失哨兵掩码零贡献隔离与规范排序 | 无 |
+| `dryer_ckpt_store` | SQLite WAL 版本、检查点与换产裁决库（`dryer_rule_versions`、`deck_commits`、`tier_checkpoints`、`changeover_decisions`），`BEGIN IMMEDIATE` 乐观锁、幂等重放、撤回与回滚隔离 | 无 |
 | `core_wetness_align` | 高基线干基湿份与排湿风温移位中心化缩放、零方差温区保护与空层保护 | `deck_board_ingest`, `dryer_ckpt_store` |
-| `tunnel_tier_reduce` | 基于 `10**9` 整数定点微单位的多层烘道区段分片归约、五态精确等价与迟到板批精确撤回 | `deck_board_ingest`, `dryer_ckpt_store` |
+| `tunnel_tier_reduce` | 基于 `10**9` 整数定点微单位的型号隔离区段分片归约、五态精确等价与迟到板批精确撤回 | `deck_board_ingest`, `dryer_ckpt_store` |
 | `steam_valve_step` | 蒸汽调节阀开度微批梯度定点累积、全局 L2 范数限幅、衰减调度与换版隔离 | `tunnel_tier_reduce`, `dryer_ckpt_store` |
 | `calcine_drift_guard` | 板面过烧煅烧漂移监测、极端得分防上下溢移位归一权重与离群过烧温区隔离 | `tunnel_tier_reduce`, `dryer_ckpt_store` |
-| `board_batch_replay` | 逐条/微批/合批/乱序/分片五态等价对拍验证、故障回放及 `tracemalloc` O(N) 性能基准 | 上述全部 6 个子包 |
+| `changeover_adjudicator` | 混批换产双型号同时验收、分型试行/整道快切断言门限（废板、时延、内存、现网不下扰、回滚可复现）与可审计裁决 | `deck_board_ingest`, `tunnel_tier_reduce` |
+| `board_batch_replay` | 逐条/微批/合批/乱序/分片五态等价对拍验证、故障回放及 `tracemalloc` O(N) 性能基准 | 上述全部子包 |
 
-顶层 `orchestrator.py` 负责串联上述 7 个领域子包并将当前生效的 `DryerRuleVersion` 传播至 `core_wetness_align`、`tunnel_tier_reduce`、`steam_valve_step` 与 `calcine_drift_guard`；`http_api.py` 与 `cli.py` 分别提供 HTTP 接入和命令行入口。
+顶层 `orchestrator.py` 负责串联上述子包并将当前生效的 `DryerRuleVersion` 传播至 `core_wetness_align`、`tunnel_tier_reduce`、`steam_valve_step`、`calcine_drift_guard` 与 `changeover_adjudicator`；`http_api.py` 与 `cli.py` 分别提供 HTTP 接入和命令行入口。
 
 ## HTTP 接口规范
 
@@ -54,6 +58,9 @@ PYTHONPATH=src python3 -m gypsum_tunnel_align.cli serve --host 127.0.0.1 --port 
 - `GET /api/v1/dryer/state`：查询当前或指定 `rule_version` 的区段检查点汇总、调节阀累积状态与过烧隔离评估结果。
 - `GET /api/v1/dryer/reconcile`：核对持久化提交账本与区段检查点的活跃记录数一致性，并附带当前规则版本下的五态对拍探针结果。
 - `POST /api/v1/dryer/rollback`：在乐观锁保护下切换或回滚生效的烘道规则版本，隔离旧版本残余累积器。
+- `POST /api/v1/dryer/changeover/adjudicate`：对混批换产的分型试行与整道快切两方案逐门限打分，两型号同时验收后裁决可行方案并落库留痕。
+- `POST /api/v1/dryer/changeover/trial`：以 `commit=False` 影子评估混批，输出混批拆区/乱序/补零对拍、现网不下扰与回滚可复现证据。
+- `GET /api/v1/dryer/changeover/decisions`：列出已落库的换产裁决账本及其完整证据链。
 
 ## 二期演进预留与设计文档
 

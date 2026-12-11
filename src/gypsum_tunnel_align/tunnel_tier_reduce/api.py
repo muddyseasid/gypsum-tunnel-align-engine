@@ -16,6 +16,7 @@ from gypsum_tunnel_align.dryer_ckpt_store.types import (
 )
 from gypsum_tunnel_align.tunnel_tier_reduce.types import (
     TierAccumulator,
+    TierKey,
     TierMismatchError,
     TierReductionSnapshot,
     TierSummary,
@@ -33,12 +34,13 @@ def _check_compatible(left: TierAccumulator, right: TierAccumulator) -> None:
         left.rule_version != right.rule_version
         or left.zone_id != right.zone_id
         or left.deck_level != right.deck_level
+        or left.board_grade != right.board_grade
         or left.anchor_wetness_q != right.anchor_wetness_q
         or left.anchor_temp_q != right.anchor_temp_q
     ):
         raise TierMismatchError(
-            f"Incompatible tiers: ({left.rule_version},{left.zone_id},{left.deck_level}) "
-            f"vs ({right.rule_version},{right.zone_id},{right.deck_level})"
+            f"Incompatible tiers: ({left.rule_version},{left.zone_id},{left.deck_level},{left.board_grade}) "
+            f"vs ({right.rule_version},{right.zone_id},{right.deck_level},{right.board_grade})"
         )
 
 
@@ -46,7 +48,7 @@ def merge_two_accumulators(left: TierAccumulator, right: TierAccumulator) -> Tie
     """Commutative and associative exact fixed-point addition of two tier states."""
     _check_compatible(left, right)
     return TierAccumulator(
-        left.rule_version, left.zone_id, left.deck_level,
+        left.rule_version, left.zone_id, left.deck_level, left.board_grade,
         left.active_count + right.active_count,
         left.anchor_wetness_q, left.anchor_temp_q,
         left.sum_wet_dev_q + right.sum_wet_dev_q,
@@ -63,7 +65,7 @@ def retract_two_accumulators(total: TierAccumulator, delta: TierAccumulator) -> 
     if delta.active_count > total.active_count:
         raise TierMismatchError(f"Cannot retract {delta.active_count} from {total.active_count}")
     return TierAccumulator(
-        total.rule_version, total.zone_id, total.deck_level,
+        total.rule_version, total.zone_id, total.deck_level, total.board_grade,
         total.active_count - delta.active_count,
         total.anchor_wetness_q, total.anchor_temp_q,
         total.sum_wet_dev_q - delta.sum_wet_dev_q,
@@ -78,7 +80,10 @@ def materialize_summary(acc: TierAccumulator) -> TierSummary:
     """Convert an exact integer accumulator into IEEE-754 double summary statistics."""
     n = acc.active_count
     if n <= 0:
-        return TierSummary(acc.rule_version, acc.zone_id, acc.deck_level, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, True)
+        return TierSummary(
+            acc.rule_version, acc.zone_id, acc.deck_level, acc.board_grade, 0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, True,
+        )
     scale_sq = MICRO_SCALE * MICRO_SCALE
     wet_mean = float(Fraction(acc.anchor_wetness_q * n + acc.sum_wet_dev_q, n * MICRO_SCALE))
     wet_var = float(Fraction(max(0, n * acc.sum_wet_sq_q - acc.sum_wet_dev_q**2), n * n * scale_sq))
@@ -86,7 +91,7 @@ def materialize_summary(acc: TierAccumulator) -> TierSummary:
     temp_var = float(Fraction(max(0, n * acc.sum_temp_sq_q - acc.sum_temp_dev_q**2), n * n * scale_sq))
     grad_mean = float(Fraction(acc.sum_valve_grad_q, n * MICRO_SCALE))
     return TierSummary(
-        acc.rule_version, acc.zone_id, acc.deck_level, n,
+        acc.rule_version, acc.zone_id, acc.deck_level, acc.board_grade, n,
         wet_mean, wet_var, math.sqrt(wet_var) if wet_var > 0.0 else 0.0,
         temp_mean, temp_var, math.sqrt(temp_var) if temp_var > 0.0 else 0.0,
         grad_mean, False,
@@ -97,6 +102,7 @@ def accumulator_to_delta(acc: TierAccumulator) -> TierDeltaPayload:
     """Convert an in-memory TierAccumulator to a serializable checkpoint delta."""
     return TierDeltaPayload(
         acc.zone_id, acc.deck_level, acc.active_count, acc.anchor_wetness_q, acc.anchor_temp_q,
+        acc.board_grade,
         acc.sum_wet_dev_q, acc.sum_wet_sq_q, acc.sum_temp_dev_q, acc.sum_temp_sq_q, acc.sum_valve_grad_q,
     )
 
@@ -104,16 +110,17 @@ def accumulator_to_delta(acc: TierAccumulator) -> TierDeltaPayload:
 def accumulator_from_checkpoint(row: TierCheckpointRow) -> TierAccumulator:
     """Hydrate a TierAccumulator from a persisted SQLite checkpoint row."""
     return TierAccumulator(
-        row.rule_version, row.zone_id, row.deck_level, row.active_count, row.anchor_wetness_q,
-        row.anchor_temp_q, row.sum_wet_dev_q, row.sum_wet_sq_q, row.sum_temp_dev_q,
-        row.sum_temp_sq_q, row.sum_valve_grad_q,
+        row.rule_version, row.zone_id, row.deck_level, row.board_grade, row.active_count,
+        row.anchor_wetness_q, row.anchor_temp_q, row.sum_wet_dev_q, row.sum_wet_sq_q,
+        row.sum_temp_dev_q, row.sum_temp_sq_q, row.sum_valve_grad_q,
     )
 
 
-def _snapshot_digest(rule_version: str, accumulators: Mapping[tuple[str, int], TierAccumulator]) -> str:
+def _snapshot_digest(rule_version: str, accumulators: Mapping[TierKey, TierAccumulator]) -> str:
     canonical = [
         [
-            a.zone_id, a.deck_level, a.active_count, str(a.anchor_wetness_q), str(a.anchor_temp_q),
+            a.zone_id, a.deck_level, a.board_grade, a.active_count,
+            str(a.anchor_wetness_q), str(a.anchor_temp_q),
             str(a.sum_wet_dev_q), str(a.sum_wet_sq_q), str(a.sum_temp_dev_q),
             str(a.sum_temp_sq_q), str(a.sum_valve_grad_q),
         ]
@@ -124,7 +131,7 @@ def _snapshot_digest(rule_version: str, accumulators: Mapping[tuple[str, int], T
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _build_snapshot(rule_version: str, accumulators: dict[tuple[str, int], TierAccumulator]) -> TierReductionSnapshot:
+def _build_snapshot(rule_version: str, accumulators: dict[TierKey, TierAccumulator]) -> TierReductionSnapshot:
     clean_map = {k: accumulators[k] for k in sorted(accumulators.keys()) if accumulators[k].active_count > 0}
     summaries = tuple(materialize_summary(clean_map[k]) for k in sorted(clean_map.keys()))
     total_active = sum(a.active_count for a in clean_map.values())
@@ -135,7 +142,7 @@ def merge_tier_maps(
     maps: Iterable[Mapping[tuple[str, int], TierAccumulator]], rule_version: str
 ) -> TierReductionSnapshot:
     """Merge arbitrary shard or micro-batch tier accumulator maps in any order."""
-    merged: dict[tuple[str, int], TierAccumulator] = {}
+    merged: dict[TierKey, TierAccumulator] = {}
     for tier_map in maps:
         for key, acc in tier_map.items():
             if acc.rule_version != rule_version:
@@ -145,8 +152,8 @@ def merge_tier_maps(
 
 
 def retract_tier_maps(
-    base_map: Mapping[tuple[str, int], TierAccumulator],
-    delta_map: Mapping[tuple[str, int], TierAccumulator],
+    base_map: Mapping[TierKey, TierAccumulator],
+    delta_map: Mapping[TierKey, TierAccumulator],
     rule_version: str,
 ) -> TierReductionSnapshot:
     """Subtract a late-arriving batch delta map from a base tier accumulator map."""
@@ -169,7 +176,7 @@ class TunnelTierReducer:
         self._rule = rule
         self._anchor_wet_q = _to_micro(rule.target_wetness_pct)
         self._anchor_temp_q = _to_micro(rule.max_exhaust_temp_c)
-        self._state: dict[tuple[str, int], list[int]] = {}
+        self._state: dict[TierKey, list[int]] = {}
 
     @property
     def rule_version(self) -> str:
@@ -179,7 +186,7 @@ class TunnelTierReducer:
         """Fold a single record in O(1) memory; masked records add zero contribution."""
         if not rec.is_active or rec.weight <= 0.0:
             return
-        key = (rec.zone_id, rec.deck_level)
+        key: TierKey = (rec.zone_id, rec.deck_level, rec.board_grade)
         w_dev = _to_micro(rec.dry_basis_wetness) - self._anchor_wet_q
         t_dev = _to_micro(rec.exhaust_temp_c) - self._anchor_temp_q
         v_grad = w_dev - (t_dev // 4)
@@ -200,11 +207,11 @@ class TunnelTierReducer:
 
     def snapshot(self) -> TierReductionSnapshot:
         accumulators = {
-            (z, d): TierAccumulator(
-                self._rule.rule_version, z, d, b[0], self._anchor_wet_q, self._anchor_temp_q,
+            (z, d, g): TierAccumulator(
+                self._rule.rule_version, z, d, g, b[0], self._anchor_wet_q, self._anchor_temp_q,
                 b[1], b[2], b[3], b[4], b[5],
             )
-            for (z, d), b in self._state.items()
+            for (z, d, g), b in self._state.items()
             if b[0] > 0
         }
         return _build_snapshot(self._rule.rule_version, accumulators)
